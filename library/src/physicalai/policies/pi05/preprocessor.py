@@ -24,12 +24,14 @@ import torch.nn.functional as F  # noqa: N812
 
 from physicalai.data import Feature, FeatureType, NormalizationParameters
 from physicalai.data.constants import IMAGE_MASKS, TOKENIZED_PROMPT, TOKENIZED_PROMPT_MASK
-from physicalai.data.observation import ACTION, IMAGES, STATE, TASK, Observation
+from physicalai.data.observation import ACTION, IMAGES, PREV_CHUNK_LEFT_OVER, STATE, TASK, Observation
 from physicalai.policies.utils.normalization import (
     FeatureNormalizeTransform,
     NormalizationType,
     normalize_rtc_prev_action_chunk,
 )
+
+from .relative_actions import RELATIVE_MASK, shift_by_state
 
 logger = logging.getLogger(__name__)
 
@@ -146,6 +148,8 @@ class Pi05Preprocessor(torch.nn.Module):
         max_token_len: Maximum tokenized prompt length.
         tokenizer_name: HuggingFace tokenizer name for PaliGemma.
         empty_cameras: Number of empty camera slots to add as -1-filled images.
+        relative_mask: Per action dim, whether actions are made relative to the raw state
+            before normalization. ``None`` keeps actions absolute.
     """
 
     def __init__(
@@ -157,6 +161,7 @@ class Pi05Preprocessor(torch.nn.Module):
         tokenizer_name: str = "google/paligemma-3b-pt-224",
         empty_cameras: int = 0,
         normalization_mode: str = "QUANTILES",
+        relative_mask: list[bool] | None = None,
     ) -> None:
         """Initialize Pi05Preprocessor."""
         super().__init__()
@@ -168,6 +173,7 @@ class Pi05Preprocessor(torch.nn.Module):
         self._tokenizer = None
         self.empty_cameras = empty_cameras
         self.normalization_mode = normalization_mode
+        self.relative_mask = relative_mask
 
         norm_map = _norm_map_for_mode(normalization_mode)
         if features is not None:
@@ -185,6 +191,12 @@ class Pi05Preprocessor(torch.nn.Module):
             Dictionary with tokenized_prompt, tokenized_prompt_mask, image tensor lists,
             image_masks, and optionally padded/normalized ACTION.
         """
+        if self.relative_mask is not None:
+            batch = dict(batch)
+            for key in (ACTION, PREV_CHUNK_LEFT_OVER):
+                if batch.get(key) is not None:
+                    batch[key] = shift_by_state(batch[key], batch[STATE], self.relative_mask, sign=-1)
+
         # Normalize state/action
         batch = self._state_action_normalizer(batch)
         batch = normalize_rtc_prev_action_chunk(batch, self._state_action_normalizer)
@@ -343,15 +355,19 @@ class Pi05Postprocessor(torch.nn.Module):
     Args:
         features: Dictionary mapping feature names to Feature objects.
         normalization_mode: Normalization method matching the preprocessor.
+        relative_mask: Per action dim, whether the raw ``STATE`` in the batch is added
+            back after denormalization. ``None`` keeps actions as predicted.
     """
 
     def __init__(
         self,
         features: dict[str, Feature] | None = None,
         normalization_mode: str = "QUANTILES",
+        relative_mask: list[bool] | None = None,
     ) -> None:
         """Initialize Pi05Postprocessor."""
         super().__init__()
+        self.relative_mask = relative_mask
 
         norm_map = _norm_map_for_mode(normalization_mode)
         if features is not None:
@@ -361,14 +377,22 @@ class Pi05Postprocessor(torch.nn.Module):
             self._action_denormalizer = torch.nn.Identity()
 
     def forward(self, batch: dict[str, Any]) -> dict[str, torch.Tensor]:
-        """Denormalize actions.
+        """Denormalize actions, then make them absolute when trained relative.
 
         Returns:
             Batch dict with denormalized actions.
+
+        Raises:
+            ValueError: If actions are relative but the batch has no raw ``STATE``.
         """
         batch = dict(batch)
         if ACTION in batch:
             batch[ACTION] = self._action_denormalizer({ACTION: batch[ACTION]})[ACTION]
+            if self.relative_mask is not None:
+                if batch.get(STATE) is None:
+                    msg = "Relative actions need the raw state to be passed to the postprocessor"
+                    raise ValueError(msg)
+                batch[ACTION] = shift_by_state(batch[ACTION], batch[STATE], self.relative_mask, sign=1)
         return batch
 
 
@@ -395,6 +419,7 @@ def make_pi05_preprocessors(
         Tuple of (preprocessor, postprocessor).
     """
     features: dict[str, Feature] = {}
+    relative_mask = cast("list[bool] | None", stats.get(ACTION, {}).get(RELATIVE_MASK)) if stats else None
     if stats is not None:
         for key, stat in stats.items():
             if ACTION in key:
@@ -435,11 +460,13 @@ def make_pi05_preprocessors(
         max_token_len=max_token_len,
         empty_cameras=empty_cameras,
         normalization_mode=normalization_mode,
+        relative_mask=relative_mask,
     )
 
     postprocessor = Pi05Postprocessor(
         features=features,
         normalization_mode=normalization_mode,
+        relative_mask=relative_mask,
     )
 
     return preprocessor, postprocessor

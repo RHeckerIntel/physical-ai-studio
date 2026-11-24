@@ -68,6 +68,12 @@ class Pi05Config(PeftConfigMixin, SnapFlowConfigMixin, Config):
             ``"QUANTILES"`` maps data to [-1, 1] using the 1st and 99th percentiles,
             which is robust to outliers. ``"MEAN_STD"`` uses zero-mean unit-variance
             normalization. Defaults to ``"QUANTILES"`` (matching lerobot pi0/pi05).
+        use_relative_actions: Train on actions relative to the current state
+            (``action - state``), like OpenPI ``DeltaActions`` and lerobot
+            ``use_relative_actions``. Action stats are recomputed over relative chunks
+            and inference adds the state back. Defaults to False.
+        relative_exclude_joints: Action names (substring match, case-insensitive) kept
+            absolute when ``use_relative_actions`` is set. Defaults to ``("gripper",)``.
 
         optimizer_lr: Learning rate for the optimizer. Defaults to 2.5e-5.
         optimizer_betas: Beta coefficients for Adam optimizer. Defaults to (0.9, 0.95).
@@ -133,6 +139,9 @@ class Pi05Config(PeftConfigMixin, SnapFlowConfigMixin, Config):
     }
 
     normalization_mode: Literal["MEAN_STD", "QUANTILES"] = "QUANTILES"
+
+    use_relative_actions: bool = False
+    relative_exclude_joints: tuple[str, ...] = ("gripper",)
 
     optimizer_lr: float = 2.5e-5
     optimizer_betas: tuple[float, float] = (0.9, 0.95)

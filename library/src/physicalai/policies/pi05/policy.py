@@ -42,6 +42,7 @@ from .preprocessor import make_pi05_preprocessors
 from .pretrained_utils import detect_normalization_mode as _detect_normalization_mode
 from .pretrained_utils import extract_dataset_stats as _extract_dataset_stats
 from .pretrained_utils import fix_state_dict_keys as _fix_state_dict_keys
+from .relative_actions import RELATIVE_MASK, strip_relative_mask, with_relative_action_stats
 
 if TYPE_CHECKING:
     from physicalai.data import Observation
@@ -88,6 +89,9 @@ class Pi05(PeftPolicyMixin, SnapFlowPolicyMixin, RTCPolicyMixin, ExportablePolic
         train_expert_only: Train only action expert. Default: False.
         normalization_mode: Normalization method for state/action features — ``"QUANTILES"``
             (percentile-based, robust to outliers) or ``"MEAN_STD"``. Default: ``"QUANTILES"``.
+        use_relative_actions: Train on ``action - state`` (OpenPI ``DeltaActions``). Action
+            stats are recomputed over relative chunks at ``setup``. Default: False.
+        relative_exclude_joints: Action names kept absolute. Default: ``("gripper",)``.
 
         optimizer_lr: Learning rate. Default: 2.5e-5.
         optimizer_betas: Adam beta coefficients. Default: (0.9, 0.95).
@@ -164,6 +168,9 @@ class Pi05(PeftPolicyMixin, SnapFlowPolicyMixin, RTCPolicyMixin, ExportablePolic
         lora_lr_scale: float = 10.0,
         # Normalization
         normalization_mode: Literal["MEAN_STD", "QUANTILES"] = "QUANTILES",
+        # Relative actions
+        use_relative_actions: bool = False,
+        relative_exclude_joints: tuple[str, ...] = ("gripper",),
         # Optimizer
         optimizer_lr: float = 2.5e-5,
         optimizer_betas: tuple[float, float] = (0.9, 0.95),
@@ -202,6 +209,8 @@ class Pi05(PeftPolicyMixin, SnapFlowPolicyMixin, RTCPolicyMixin, ExportablePolic
                 lora_adapter_dtype=lora_adapter_dtype,
                 lora_use_dora=lora_use_dora,
                 lora_lr_scale=lora_lr_scale,
+                use_relative_actions=use_relative_actions,
+                relative_exclude_joints=relative_exclude_joints,
                 optimizer_lr=optimizer_lr,
                 optimizer_betas=optimizer_betas,
                 optimizer_eps=optimizer_eps,
@@ -254,6 +263,8 @@ class Pi05(PeftPolicyMixin, SnapFlowPolicyMixin, RTCPolicyMixin, ExportablePolic
                 lora_use_dora=lora_use_dora,
                 lora_lr_scale=lora_lr_scale,
                 normalization_mode=normalization_mode,
+                use_relative_actions=use_relative_actions,
+                relative_exclude_joints=relative_exclude_joints,
                 optimizer_lr=optimizer_lr,
                 optimizer_betas=optimizer_betas,
                 optimizer_eps=optimizer_eps,
@@ -398,6 +409,8 @@ class Pi05(PeftPolicyMixin, SnapFlowPolicyMixin, RTCPolicyMixin, ExportablePolic
         lora_adapter_dtype: Literal["float32", "auto"] = "float32",
         lora_use_dora: bool = False,
         lora_lr_scale: float = 10.0,
+        use_relative_actions: bool = False,
+        relative_exclude_joints: tuple[str, ...] = ("gripper",),
         optimizer_lr: float = 2.5e-5,
         optimizer_betas: tuple[float, float] = (0.9, 0.95),
         optimizer_eps: float = 1e-8,
@@ -444,6 +457,8 @@ class Pi05(PeftPolicyMixin, SnapFlowPolicyMixin, RTCPolicyMixin, ExportablePolic
             lora_adapter_dtype: Override precision for newly created LoRA parameters.
             lora_use_dora: Override whether to use DoRA instead of plain LoRA.
             lora_lr_scale: Override the LoRA/DoRA learning-rate multiplier.
+            use_relative_actions: Whether to train on actions relative to the state.
+            relative_exclude_joints: Action names kept absolute.
             optimizer_lr: Override learning rate.
             optimizer_betas: Override Adam beta coefficients.
             optimizer_eps: Override optimizer epsilon.
@@ -540,6 +555,8 @@ class Pi05(PeftPolicyMixin, SnapFlowPolicyMixin, RTCPolicyMixin, ExportablePolic
         hf_config["lora_adapter_dtype"] = lora_adapter_dtype
         hf_config["lora_use_dora"] = lora_use_dora
         hf_config["lora_lr_scale"] = lora_lr_scale
+        hf_config["use_relative_actions"] = use_relative_actions
+        hf_config["relative_exclude_joints"] = tuple(relative_exclude_joints)
         hf_config["optimizer_lr"] = optimizer_lr
         hf_config["optimizer_betas"] = optimizer_betas
         hf_config["optimizer_eps"] = optimizer_eps
@@ -595,6 +612,13 @@ class Pi05(PeftPolicyMixin, SnapFlowPolicyMixin, RTCPolicyMixin, ExportablePolic
             raise TypeError(msg)
 
         stats_dict = train_dataset.stats
+        if self.config.use_relative_actions:
+            stats_dict = with_relative_action_stats(
+                stats_dict,
+                train_dataset,
+                self.config.chunk_size,
+                self.config.relative_exclude_joints,
+            )
 
         if self.model is not None:
             # Fine-tuning path: model exists from pretrained, but the
@@ -674,7 +698,7 @@ class Pi05(PeftPolicyMixin, SnapFlowPolicyMixin, RTCPolicyMixin, ExportablePolic
             raise ValueError(msg)
 
         loss, loss_dict = self.model.compute_val_loss(self._preprocessor(batch.to_dict()))
-        loss_dict["action_pred"] = self._postprocessor({ACTION: loss_dict["action_pred"]})[ACTION]
+        loss_dict["action_pred"] = self._postprocessor({ACTION: loss_dict["action_pred"], STATE: batch.state})[ACTION]
         return loss, loss_dict
 
     @torch.no_grad()
@@ -695,11 +719,12 @@ class Pi05(PeftPolicyMixin, SnapFlowPolicyMixin, RTCPolicyMixin, ExportablePolic
             msg = "Model is not initialized"
             raise ValueError(msg)
 
-        processed_batch = self._preprocessor(batch.to(self.device).to_dict())
+        batch = batch.to(self.device)
+        processed_batch = self._preprocessor(batch.to_dict())
         self._validate_rtc_inputs(processed_batch)
         actions = self.model.predict_action_chunk(processed_batch)
 
-        return self._postprocessor({ACTION: actions})[ACTION]
+        return self._postprocessor({ACTION: actions, STATE: batch.state})[ACTION]
 
     def training_step(self, batch: Observation, batch_idx: int) -> torch.Tensor:
         """Lightning training step.
@@ -964,9 +989,14 @@ class Pi05(PeftPolicyMixin, SnapFlowPolicyMixin, RTCPolicyMixin, ExportablePolic
             )
             raise ValueError(msg)
 
+        action_stats = strip_relative_mask(self._dataset_stats[ACTION])
+        relative_mask = self._dataset_stats[ACTION].get(RELATIVE_MASK)
+        # The torch export runs the policy's own postprocessor, which already adds the state back.
+        callback_specs = [ComponentSpec(type="relative_actions", mask=relative_mask)] if relative_mask else []
+
         normalize_stats: dict[str, Any] = {STATE: self._dataset_stats[f"observation.{STATE}"]}
         if self.rtc_enabled:
-            normalize_stats[PREV_CHUNK_LEFT_OVER] = self._dataset_stats[ACTION]
+            normalize_stats[PREV_CHUNK_LEFT_OVER] = action_stats
 
         noise_specs = (
             [ComponentSpec(type="noise", shape=[self.config.chunk_size, self.config.max_action_dim])]
@@ -989,7 +1019,7 @@ class Pi05(PeftPolicyMixin, SnapFlowPolicyMixin, RTCPolicyMixin, ExportablePolic
         postproc_specs = [
             ComponentSpec(
                 type="denormalize",
-                stats={ACTION: self._dataset_stats[ACTION]},
+                stats={ACTION: action_stats},
                 mode=self.config.normalization_mode.lower(),
             ),
         ]
@@ -1019,6 +1049,7 @@ class Pi05(PeftPolicyMixin, SnapFlowPolicyMixin, RTCPolicyMixin, ExportablePolic
                 ),
             ],
             postprocessors_specs=postproc_specs,
+            callbacks_specs=callback_specs,
         )
         extra_args["openvino"] = OpenVINOExportParameters(
             outputs=output_names,
@@ -1034,6 +1065,7 @@ class Pi05(PeftPolicyMixin, SnapFlowPolicyMixin, RTCPolicyMixin, ExportablePolic
                 ),
             ],
             postprocessors_specs=postproc_specs,
+            callbacks_specs=callback_specs,
         )
         extra_args["torch"] = TorchExportParameters(
             # Eager torch samples the noise itself; Observation has no noise field.
@@ -1051,6 +1083,7 @@ class Pi05(PeftPolicyMixin, SnapFlowPolicyMixin, RTCPolicyMixin, ExportablePolic
                 ),
             ],
             postprocessors_specs=postproc_specs,
+            callbacks_specs=callback_specs,
             delegate="portable",
         )
 
