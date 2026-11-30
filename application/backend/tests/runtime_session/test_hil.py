@@ -134,6 +134,12 @@ async def test_interrupt_moves_a_torque_leader_to_the_follower(
         assert len(sent_actions(tmp_path / "leader.jsonl")) > 3
 
         await _send(session, ResumeCommand(request_id=""))
-        assert not leader.torque  # free again for the human
+        assert leader.torque  # resumed without recording: the leader keeps holding
+
+        # Interrupting again moves the held leader once more; stopping the control frees it.
+        await _send(session, InterruptCommand(request_id=""))
+        assert leader.torque
+        await session.set_control(None)
+        assert not leader.torque
     finally:
         await session.stop()

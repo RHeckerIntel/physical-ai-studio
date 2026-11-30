@@ -46,7 +46,8 @@ class HilControl(Control):
     over. ``take_over`` switches the leader's torque off again, opens an episode on the loaded
     dataset and ticks a :class:`TeleopControl`; ``resume`` saves the episode and starts the model
     afresh, easing from wherever the human left the follower. A save that fails leaves it
-    interrupted, to take over again or resume without recording.
+    interrupted, to take over again or resume without recording. Resumed without recording, the
+    leader keeps its torque on and holds where it is until the next take over or the control stops.
     """
 
     def __init__(
@@ -119,7 +120,9 @@ class HilControl(Control):
         if self.config.phase == "teleop":
             self._hold("interrupted")  # while the episode saves
             await self._episode("save_episode", SaveEpisodeCommand(request_id=""))
-        self._release_leader()  # when resumed without taking over
+        # Resumed without taking over, a leader moved to the follower keeps its torque on and holds
+        # there, rather than dropping; taking over or stopping the control frees it.
+        self.leader_move = None
         self.inference.on_start()
         self.changed(self.config.model_copy(update={"phase": "inference"}))
         return CommandDone()
