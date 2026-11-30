@@ -19,6 +19,7 @@ import {
 
 import { $api } from '../../../api/client';
 import { SchemaEnvironmentDraft, SchemaModel } from '../../../api/openapi-spec';
+import { NewDatasetForm } from '../../../routes/datasets/new-dataset.component';
 import {
     BackendSelection,
     defaultBackend,
@@ -32,6 +33,9 @@ import { PendingConfirmation, SessionCommand, usePartCommand } from './use-part-
 
 export type PartAction = 'reload' | 'swap' | 'unload';
 
+/** What the swap dialog shows: a picker for a part, or the form creating a new dataset. */
+type Swapping = SessionPartName | 'new_dataset';
+
 interface Choice {
     id: string;
     name: string;
@@ -44,12 +48,15 @@ const SwapDialog = ({
     current,
     onPick,
     close,
+    onCreate,
 }: {
     title: string;
     choices: Choice[];
     current: string | null | undefined;
     onPick: (id: string) => void;
     close: () => void;
+    /** Offer to create a new one instead, e.g. a dataset to record into. */
+    onCreate?: { label: string; press: () => void };
 }) => {
     const [selected, setSelected] = useState<string | null>(current ?? null);
 
@@ -69,6 +76,11 @@ const SwapDialog = ({
                 </Picker>
             </Content>
             <ButtonGroup>
+                {onCreate !== undefined && (
+                    <Button variant='secondary' onPress={onCreate.press}>
+                        {onCreate.label}
+                    </Button>
+                )}
                 <Button variant='secondary' onPress={close}>
                     Cancel
                 </Button>
@@ -240,7 +252,7 @@ export const PartControlsProvider = ({ children }: { children: ReactNode }) => {
     const { state, loading } = useRuntimeSession();
     const { run, confirmation } = usePartCommand();
     const [commandPart, setCommandPart] = useState<SessionPartName | null>(null);
-    const [swapping, setSwapping] = useState<SessionPartName | null>(null);
+    const [swapping, setSwapping] = useState<Swapping | null>(null);
 
     const { data: environments = [] } = $api.useQuery('get', '/api/projects/{project_id}/environments', {
         params: { path: { project_id } },
@@ -331,7 +343,23 @@ export const PartControlsProvider = ({ children }: { children: ReactNode }) => {
                         current={dataset?.dataset_id}
                         onPick={(dataset_id) => void runFor('dataset', { command: 'load_dataset', dataset_id })}
                         close={close}
+                        onCreate={{ label: 'Create new dataset', press: () => setSwapping('new_dataset') }}
                     />
+                )}
+                {swapping === 'new_dataset' && (
+                    <Suspense fallback={<ProgressCircle isIndeterminate aria-label='Loading environments' />}>
+                        <NewDatasetForm
+                            project_id={project_id}
+                            defaultEnvironmentId={state?.environment?.environment_id ?? undefined}
+                            onDone={(created) => {
+                                close();
+                                if (created?.id) {
+                                    // A new dataset is loaded right away, ready to record into.
+                                    void runFor('dataset', { command: 'load_dataset', dataset_id: created.id });
+                                }
+                            }}
+                        />
+                    </Suspense>
                 )}
                 {swapping === 'model' && (
                     <LoadModelDialog

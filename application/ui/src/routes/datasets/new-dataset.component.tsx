@@ -21,8 +21,10 @@ import { SchemaDatasetOutput } from '../../api/openapi-spec';
 interface NewDatasetFormProps {
     project_id: string;
     onDone: (dataset: SchemaDatasetOutput | undefined) => void;
+    /** The environment picked at first, if it is one of the project's; else the first one. */
+    defaultEnvironmentId?: string;
 }
-export const NewDatasetForm = ({ project_id, onDone }: NewDatasetFormProps) => {
+export const NewDatasetForm = ({ project_id, onDone, defaultEnvironmentId }: NewDatasetFormProps) => {
     const saveMutation = $api.useMutation('post', '/api/dataset', {
         meta: {
             invalidates: [['get', '/api/projects/{project_id}', { params: { path: { project_id } } }]],
@@ -39,7 +41,9 @@ export const NewDatasetForm = ({ project_id, onDone }: NewDatasetFormProps) => {
         },
     });
 
-    const [environmentId, setEnvironmentId] = useState<string | undefined>(environments[0]?.id);
+    const [environmentId, setEnvironmentId] = useState<string | undefined>(
+        environments.find((environment) => environment.id === defaultEnvironmentId)?.id ?? environments[0]?.id
+    );
 
     const save = async (e: React.FormEvent<HTMLFormElement>) => {
         e.preventDefault();
