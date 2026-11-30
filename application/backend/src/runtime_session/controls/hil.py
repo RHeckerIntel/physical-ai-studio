@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from runtime_session.bus import Bus
     from runtime_session.controls.base import Commands
     from runtime_session.model import ProcessModel
+    from runtime_session.rerun import RerunObserver
     from runtime_session.store import Store
     from schemas.runtime_session import HilControlConfig, HilPhase
 
@@ -49,7 +50,14 @@ class HilControl(Control):
     """
 
     def __init__(
-        self, store: Store, model: ProcessModel, leader: Robot, config: HilControlConfig, bus: Bus | None = None
+        self,
+        store: Store,
+        model: ProcessModel,
+        leader: Robot,
+        config: HilControlConfig,
+        bus: Bus | None = None,
+        *,
+        observer: RerunObserver | None = None,
     ) -> None:
         config = config.model_copy(update={"phase": "inference"})
         super().__init__(store, config, name="HilControl", hz=config.model.hz, bus=bus)
@@ -59,7 +67,7 @@ class HilControl(Control):
         """Whether the leader's torque is on, for it to be moved to the follower, rather than free."""
         self.leader_move: tuple[np.ndarray, np.ndarray, float] | None = None
         """Where the leader moves from and to, and since when; ``None`` once it is there."""
-        self.inference = ModelControl(store, model, config.model)
+        self.inference = ModelControl(store, model, config.model, observer=observer)
         self.teleop = TeleopControl(
             store, leader, TeleopControlConfig(hz=config.model.hz, grace_s=config.takeover_grace_s)
         )
